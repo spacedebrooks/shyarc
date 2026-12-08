@@ -1,0 +1,582 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>OCULAR // TRACKER</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%;
+      height: 100%;
+      background: #030102;
+      overflow: hidden;
+      font-family: "Courier New", Courier, monospace;
+      touch-action: none;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+    canvas#view {
+      display: block;
+      width: 100vw;
+      height: 100dvh;
+    }
+    .scanlines {
+      position: fixed;
+      inset: 0;
+      pointer-events: none;
+      background: repeating-linear-gradient(
+        to bottom,
+        rgba(0, 0, 0, 0) 0px,
+        rgba(0, 0, 0, 0) 2px,
+        rgba(0, 0, 0, 0.28) 3px,
+        rgba(0, 0, 0, 0.28) 4px
+      );
+      z-index: 5;
+    }
+    #hud-top {
+      position: fixed;
+      top: 14px;
+      left: 0;
+      right: 0;
+      text-align: center;
+      font-size: 11px;
+      letter-spacing: 2px;
+      color: #ff2a3c;
+      text-shadow: 0 0 8px rgba(255, 30, 50, 0.8);
+      pointer-events: none;
+      z-index: 10;
+    }
+    #hud-top .dot {
+      display: inline-block;
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: #ff1e32;
+      margin-right: 6px;
+      animation: pulse 1.2s infinite;
+    }
+    @keyframes pulse {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.2; }
+    }
+    #hud-logs {
+      position: fixed;
+      left: 12px;
+      bottom: 14px;
+      width: 66vw;
+      max-width: 340px;
+      font-size: 10px;
+      line-height: 1.45;
+      color: #46e87a;
+      text-shadow: 0 0 6px rgba(70, 232, 122, 0.4);
+      pointer-events: none;
+      z-index: 10;
+    }
+    #hud-logs .warn {
+      color: #ff3044;
+      text-shadow: 0 0 6px rgba(255, 48, 68, 0.65);
+    }
+    #mode-btn {
+      position: fixed;
+      right: 12px;
+      bottom: 14px;
+      z-index: 20;
+      background: rgba(20, 4, 8, 0.85);
+      color: #ff3b4d;
+      border: 1px solid #ff2a3c;
+      padding: 8px 12px;
+      font-family: inherit;
+      font-size: 11px;
+      letter-spacing: 1px;
+      cursor: pointer;
+      box-shadow: 0 0 12px rgba(255, 30, 50, 0.35);
+    }
+    #mode-btn:active {
+      background: #ff2a3c;
+      color: #050102;
+    }
+  </style>
+</head>
+<body>
+  <div id="hud-top"><span class="dot"></span>SYS // OCULAR_TRACKING_ACTIVE</div>
+  <canvas id="view"></canvas>
+  <div class="scanlines"></div>
+  <div id="hud-logs"></div>
+  <button id="mode-btn">MODE: ASCII</button>
+
+  <script>
+    const canvas = document.getElementById('view');
+    const ctx = canvas.getContext('2d');
+    const logsEl = document.getElementById('hud-logs');
+    const modeBtn = document.getElementById('mode-btn');
+
+    // Скрытый холст для рендера самого глаза
+    const SW = 240;
+    const SH = 136;
+    const srcCanvas = document.createElement('canvas');
+    srcCanvas.width = SW;
+    srcCanvas.height = SH;
+    const srcCtx = srcCanvas.getContext('2d', { willReadFrequently: true });
+
+    // Буфер для RGB-сдвига в режиме CRT
+    const outCanvas = document.createElement('canvas');
+    outCanvas.width = SW;
+    outCanvas.height = SH;
+    const outCtx = outCanvas.getContext('2d');
+    const outImg = outCtx.createImageData(SW, SH);
+
+    let W = window.innerWidth;
+    let H = window.innerHeight;
+    let dpr = Math.min(window.devicePixelRatio || 1, 2);
+
+    function resize() {
+      W = window.innerWidth;
+      H = window.innerHeight;
+      dpr = Math.min(window.devicePixelRatio || 1, 2);
+      canvas.width = Math.floor(W * dpr);
+      canvas.height = Math.floor(H * dpr);
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    }
+    window.addEventListener('resize', resize);
+    resize();
+
+    // Простой генератор случайных чисел (чтобы вены не мерцали)
+    function makeRng(seed) {
+      let s = seed >>> 0;
+      return () => {
+        s = (s + 0x6D2B79F5) >>> 0;
+        let t = Math.imul(s ^ (s >>> 15), 1 | s);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+      };
+    }
+    const rng = makeRng(1337);
+
+    // Генерация кровеносных сосудов на белке глаза
+    const veins = [];
+    for (let i = 0; i < 30; i++) {
+      const fromLeft = i % 2 === 0;
+      const angle = (fromLeft ? 0 : Math.PI) + (rng() - 0.5) * 1.35;
+      const startDist = 92 + rng() * 14;
+      const len = 34 + rng() * 34;
+      const pts = [];
+      let cx = Math.cos(angle) * startDist;
+      let cy = Math.sin(angle) * (startDist * 0.55);
+      pts.push([cx, cy]);
+      const steps = 6;
+      let dir = angle + Math.PI + (rng() - 0.5) * 0.5;
+      for (let k = 0; k < steps; k++) {
+        dir += (rng() - 0.5) * 0.65;
+        cx += Math.cos(dir) * (len / steps);
+        cy += Math.sin(dir) * (len / steps);
+        pts.push([cx, cy]);
+      }
+      // Ответвление
+      const branchIdx = 2 + Math.floor(rng() * 3);
+      const bStart = pts[branchIdx];
+      const bPts = [bStart];
+      let bDir = dir + (rng() > 0.5 ? 0.7 : -0.7);
+      let bx = bStart[0], by = bStart[1];
+      for (let k = 0; k < 3; k++) {
+        bDir += (rng() - 0.5) * 0.6;
+        bx += Math.cos(bDir) * 6;
+        by += Math.sin(bDir) * 6;
+        bPts.push([bx, by]);
+      }
+      veins.push({ pts, bPts, width: 0.7 + rng() * 1.3, alpha: 0.45 + rng() * 0.5 });
+    }
+
+    // Генерация лучей красно-белой радужки
+    const irisRays = [];
+    const rayCount = 54;
+    for (let i = 0; i < rayCount; i++) {
+      const a = (i / rayCount) * Math.PI * 2;
+      const isPale = i % 3 === 0 || (i % 5 === 0 && rng() > 0.35);
+      irisRays.push({
+        a,
+        spread: 0.035 + rng() * 0.055,
+        inner: 11 + rng() * 4,
+        outer: 31 + rng() * 4,
+        color: isPale
+          ? (rng() > 0.3 ? 'rgba(255,235,238,0.92)' : 'rgba(255,180,190,0.85)')
+          : (rng() > 0.4 ? 'rgba(225,18,36,0.95)' : 'rgba(130,0,15,0.9)')
+      });
+    }
+
+    // Состояние глаза и глитча
+    let mode = 'ascii'; // 'ascii' | 'crt'
+    let gazeX = 0, gazeY = 0;
+    let targetX = 0, targetY = 0;
+    let lastInputTime = 0;
+    let nextSaccade = 0;
+
+    let blink = 0;
+    let blinkState = 0; // 0-открыт, 1-закрывается, 2-открывается
+    let nextBlink = performance.now() + 2600;
+
+    let glitch = 0.25;
+    let glitchBoxes = [];
+    const logLines = [];
+
+    function pushLog(text, isWarn = false) {
+      const ts = new Date().toTimeString().slice(0, 8);
+      logLines.push({ text: `[${ts}] ${text}`, isWarn });
+      if (logLines.length > 6) logLines.shift();
+      logsEl.innerHTML = logLines
+        .map(l => `<div class="${l.isWarn ? 'warn' : ''}">${l.text}</div>`)
+        .join('');
+    }
+
+    pushLog('INIT OCULAR_CORE v2.4');
+    pushLog('RENDERER: CANVAS_2D // MOBILE_OK');
+    pushLog('TOUCH_TRACKER: ONLINE');
+
+    function triggerGlitch(power = 1.0, reason = 'SIGNAL_CORRUPTION') {
+      glitch = Math.min(1.2, Math.max(glitch, power));
+      const count = 4 + Math.floor(power * 8);
+      for (let i = 0; i < count; i++) {
+        glitchBoxes.push({
+          x: W * (0.12 + Math.random() * 0.76),
+          y: H * (0.28 + Math.random() * 0.44),
+          w: 14 + Math.random() * 58,
+          h: 10 + Math.random() * 44,
+          life: 0.14 + Math.random() * 0.26,
+          red: Math.random() > 0.18
+        });
+      }
+      if (power > 0.6) pushLog(`WARN: ${reason}`, true);
+    }
+
+    function updatePointer(e, isTap) {
+      const nx = (e.clientX / W) * 2 - 1;
+      const ny = (e.clientY / H) * 2 - 1;
+      const speed = Math.hypot(nx - targetX, ny - targetY);
+      targetX = Math.max(-1, Math.min(1, nx));
+      targetY = Math.max(-1, Math.min(1, ny));
+      lastInputTime = performance.now();
+
+      if (isTap) {
+        triggerGlitch(1.0, 'DIRECT_CONTACT // RGB_DESYNC');
+        blinkState = 1;
+      } else if (speed > 0.22) {
+        triggerGlitch(0.45, 'RAPID_VECTOR_SHIFT');
+      }
+    }
+
+    window.addEventListener('pointerdown', e => {
+      if (e.target === modeBtn) return;
+      updatePointer(e, true);
+    });
+    window.addEventListener('pointermove', e => {
+      updatePointer(e, false);
+    });
+
+    modeBtn.addEventListener('click', e => {
+      e.stopPropagation();
+      mode = mode === 'ascii' ? 'crt' : 'ascii';
+      modeBtn.textContent = mode === 'ascii' ? 'MODE: ASCII' : 'MODE: CRT';
+      triggerGlitch(0.85, `SWITCH_PIPELINE -> ${mode.toUpperCase()}`);
+    });
+
+    // Отрисовка глаза на скрытый холст
+    function drawEyeToSource(now) {
+      const c = srcCtx;
+      c.fillStyle = '#000000';
+      c.fillRect(0, 0, SW, SH);
+
+      const cx = SW / 2;
+      const cy = SH / 2;
+      const rx = 104;
+      const openH = 54 * (1 - blink * 0.96);
+      const upperLift = gazeY * 6;
+      const lowerLift = gazeY * 3;
+
+      // Лёгкое багровое свечение вокруг век
+      const halo = c.createRadialGradient(cx, cy, 24, cx, cy, 118);
+      halo.addColorStop(0, 'rgba(95, 10, 18, 0.55)');
+      halo.addColorStop(1, 'rgba(0, 0, 0, 0)');
+      c.fillStyle = halo;
+      c.fillRect(0, 0, SW, SH);
+
+      // Контур разреза глаза
+      c.save();
+      c.beginPath();
+      c.moveTo(cx - rx, cy + 4);
+      c.quadraticCurveTo(cx, cy - openH * 1.45 + upperLift, cx + rx, cy + 4);
+      c.quadraticCurveTo(cx, cy + openH * 1.25 + lowerLift, cx - rx, cy + 4);
+      c.closePath();
+      c.clip();
+
+      // Белок глаза (склера)
+      const scGrad = c.createRadialGradient(
+        cx + gazeX * 14, cy + gazeY * 8, 12,
+        cx, cy, 110
+      );
+      scGrad.addColorStop(0, '#f7ecec');
+      scGrad.addColorStop(0.55, '#dfb8bc');
+      scGrad.addColorStop(0.85, '#8f1f29');
+      scGrad.addColorStop(1, '#3b0409');
+      c.fillStyle = scGrad;
+      c.fillRect(0, 0, SW, SH);
+
+      // Движущаяся часть глаза (сосуды + радужка + зрачок)
+      const ex = cx + gazeX * 28;
+      const ey = cy + gazeY * 14;
+      c.save();
+      c.translate(ex, ey);
+
+      // Кровеносные сосуды
+      c.lineCap = 'round';
+      for (const v of veins) {
+        c.strokeStyle = `rgba(195, 14, 28, ${v.alpha})`;
+        c.lineWidth = v.width;
+        c.beginPath();
+        v.pts.forEach((p, idx) => idx === 0 ? c.moveTo(p[0], p[1]) : c.lineTo(p[0], p[1]));
+        c.stroke();
+
+        c.lineWidth = v.width * 0.6;
+        c.beginPath();
+        v.bPts.forEach((p, idx) => idx === 0 ? c.moveTo(p[0], p[1]) : c.lineTo(p[0], p[1]));
+        c.stroke();
+      }
+
+      // Внешнее тёмное кольцо радужки
+      const irisR = 37;
+      c.beginPath();
+      c.arc(0, 0, irisR + 2, 0, Math.PI * 2);
+      c.fillStyle = '#180103';
+      c.fill();
+
+      // База радужки
+      const irGrad = c.createRadialGradient(0, 0, 8, 0, 0, irisR);
+      irGrad.addColorStop(0, '#5a0009');
+      irGrad.addColorStop(0.45, '#e81528');
+      irGrad.addColorStop(0.85, '#990613');
+      irGrad.addColorStop(1, '#260104');
+      c.beginPath();
+      c.arc(0, 0, irisR, 0, Math.PI * 2);
+      c.fillStyle = irGrad;
+      c.fill();
+
+      // Контрастные красно-белые лучи радужки
+      c.save();
+      c.beginPath();
+      c.arc(0, 0, irisR - 1, 0, Math.PI * 2);
+      c.clip();
+      for (const r of irisRays) {
+        c.beginPath();
+        c.moveTo(Math.cos(r.a) * r.inner, Math.sin(r.a) * r.inner);
+        c.lineTo(Math.cos(r.a - r.spread) * r.outer, Math.sin(r.a - r.spread) * r.outer);
+        c.lineTo(Math.cos(r.a + r.spread) * r.outer, Math.sin(r.a + r.spread) * r.outer);
+        c.closePath();
+        c.fillStyle = r.color;
+        c.fill();
+      }
+      c.restore();
+
+      // Зрачок (слегка пульсирует и сужается при глитче)
+      const pupilR = 13.5 + Math.sin(now * 0.003) * 1.1 - glitch * 2.5;
+      c.beginPath();
+      c.arc(0, 0, Math.max(7, pupilR), 0, Math.PI * 2);
+      c.fillStyle = '#030001';
+      c.fill();
+
+      // Блик на роговице
+      c.beginPath();
+      c.ellipse(-10, -11, 5.5, 3, -0.5, 0, Math.PI * 2);
+      c.fillStyle = 'rgba(255, 245, 245, 0.85)';
+      c.fill();
+
+      c.restore(); // конец translate(ex, ey)
+
+      // Глубокая тень от верхнего века для объёма
+      const lidShadow = c.createLinearGradient(0, cy - openH, 0, cy + 10);
+      lidShadow.addColorStop(0, 'rgba(8, 0, 2, 0.92)');
+      lidShadow.addColorStop(0.45, 'rgba(30, 0, 5, 0.35)');
+      lidShadow.addColorStop(1, 'rgba(0, 0, 0, 0)');
+      c.fillStyle = lidShadow;
+      c.fillRect(0, 0, SW, SH);
+
+      c.restore(); // конец clip
+
+      // Тёмно-красная обводка век
+      c.strokeStyle = 'rgba(120, 12, 20, 0.85)';
+      c.lineWidth = 3;
+      c.beginPath();
+      c.moveTo(cx - rx, cy + 4);
+      c.quadraticCurveTo(cx, cy - openH * 1.45 + upperLift, cx + rx, cy + 4);
+      c.quadraticCurveTo(cx, cy + openH * 1.25 + lowerLift, cx - rx, cy + 4);
+      c.stroke();
+    }
+
+    const CHARS = ' .:-=+*#%@';
+
+    // Режим 1: ASCII-глаз (как на ноутбуке)
+    function renderASCII(now) {
+      const data = srcCtx.getImageData(0, 0, SW, SH).data;
+      const boxW = Math.min(W * 0.96, H * 1.55);
+      const boxH = boxW * (SH / SW);
+      const startX = (W - boxW) / 2;
+      const startY = (H - boxH) / 2;
+
+      const cols = W < 520 ? 64 : 96;
+      const rows = Math.round(cols * (SH / SW) * 0.56);
+      const cellW = boxW / cols;
+      const cellH = boxH / rows;
+
+      ctx.font = `bold ${Math.ceil(cellH * 1.05)}px "Courier New", monospace`;
+      ctx.textBaseline = 'top';
+
+      for (let ry = 0; ry < rows; ry++) {
+        // Горизонтальный сдвиг строки при глитче
+        const tear = (glitch > 0.15 && Math.random() < glitch * 0.25)
+          ? (Math.random() - 0.5) * glitch * 26
+          : 0;
+
+        for (let rx = 0; rx < cols; rx++) {
+          const sx = Math.floor((rx / cols) * SW);
+          const sy = Math.floor((ry / rows) * SH);
+          const idx = (sy * SW + sx) * 4;
+          const r = data[idx];
+          const g = data[idx + 1];
+          const b = data[idx + 2];
+          const lum = (0.3 * r + 0.59 * g + 0.11 * b) / 255;
+
+          if (lum < 0.05) continue;
+
+          // Чёрные «провалы» коррупции на белке, как на экране ноутбука
+          const corruptWave = Math.sin(rx * 0.35 + now * 0.004) * Math.cos(ry * 0.45 - now * 0.003);
+          if (glitch > 0.2 && corruptWave > (1.05 - glitch * 0.55) && Math.random() < 0.7) {
+            continue;
+          }
+
+          const ch = CHARS[Math.min(CHARS.length - 1, Math.floor(lum * CHARS.length))];
+          const px = startX + rx * cellW + tear;
+          const py = startY + ry * cellH;
+
+          // Эффект RGB-призрака при глитче
+          if (glitch > 0.22 && Math.random() < glitch * 0.18) {
+            ctx.fillStyle = 'rgba(0, 225, 255, 0.55)';
+            ctx.fillText(ch, px - glitch * 6, py);
+          }
+
+          const rr = Math.min(255, Math.floor(r * 1.15 + 20));
+          const gg = Math.floor(g * 0.85);
+          const bb = Math.floor(b * 0.88);
+          ctx.fillStyle = `rgb(${rr},${gg},${bb})`;
+          ctx.fillText(ch, px, py);
+        }
+      }
+    }
+
+    // Режим 2: Пиксельный CRT + RGB-аберрация (как на верхнем мониторе)
+    function renderCRT() {
+      const src = srcCtx.getImageData(0, 0, SW, SH).data;
+      const dst = outImg.data;
+      const baseShift = Math.round(1 + glitch * 9);
+
+      for (let y = 0; y < SH; y++) {
+        const sliceTear = (glitch > 0.18 && Math.random() < glitch * 0.22)
+          ? Math.round((Math.random() - 0.5) * glitch * 22)
+          : 0;
+
+        for (let x = 0; x < SW; x++) {
+          const rx = Math.max(0, Math.min(SW - 1, x + baseShift + sliceTear));
+          const gx = Math.max(0, Math.min(SW - 1, x + sliceTear));
+          const bx = Math.max(0, Math.min(SW - 1, x - baseShift + sliceTear));
+
+          const di = (y * SW + x) * 4;
+          dst[di]     = src[(y * SW + rx) * 4];
+          dst[di + 1] = src[(y * SW + gx) * 4 + 1];
+          dst[di + 2] = src[(y * SW + bx) * 4 + 2];
+          dst[di + 3] = 255;
+        }
+      }
+      outCtx.putImageData(outImg, 0, 0);
+
+      const boxW = Math.min(W * 0.98, H * 1.65);
+      const boxH = boxW * (SH / SW);
+      const startX = (W - boxW) / 2;
+      const startY = (H - boxH) / 2;
+
+      ctx.imageSmoothingEnabled = false;
+      ctx.drawImage(outCanvas, startX, startY, boxW, boxH);
+    }
+
+    // Главный цикл анимации
+    let lastFrame = performance.now();
+    let logTimer = 0;
+
+    function loop(now) {
+      const dt = Math.min(0.05, (now - lastFrame) / 1000);
+      lastFrame = now;
+
+      // Если экран не трогали 2.5 сек — глаз сам оглядывается
+      if (now - lastInputTime > 2500 && now > nextSaccade) {
+        targetX = (Math.random() - 0.5) * 1.3;
+        targetY = (Math.random() - 0.5) * 0.9;
+        nextSaccade = now + 900 + Math.random() * 1900;
+        if (Math.random() < 0.28) triggerGlitch(0.45, 'AUTO_SCAN_SPIKE');
+      }
+
+      // Плавное слежение взгляда
+      gazeX += (targetX - gazeX) * Math.min(1, dt * 11);
+      gazeY += (targetY - gazeY) * Math.min(1, dt * 11);
+
+      // Логика моргания
+      if (blinkState === 0 && now > nextBlink) {
+        blinkState = 1;
+      }
+      if (blinkState === 1) {
+        blink += dt * 11;
+        if (blink >= 1) { blink = 1; blinkState = 2; }
+      } else if (blinkState === 2) {
+        blink -= dt * 7.5;
+        if (blink <= 0) {
+          blink = 0;
+          blinkState = 0;
+          nextBlink = now + 2200 + Math.random() * 3600;
+        }
+      }
+
+      // Затухание глитча
+      glitch = Math.max(0, glitch - dt * 1.9);
+      if (Math.random() < 0.008) triggerGlitch(0.55, 'MEM_OVERFLOW');
+
+      // Периодический лог координат
+      logTimer += dt;
+      if (logTimer > 1.4) {
+        logTimer = 0;
+        pushLog(`TRACK X:${gazeX.toFixed(2)} Y:${gazeY.toFixed(2)} GLITCH:${(glitch * 100).toFixed(0)}%`);
+      }
+
+      // Очистка и рендер
+      ctx.fillStyle = '#030102';
+      ctx.fillRect(0, 0, W, H);
+
+      drawEyeToSource(now);
+      if (mode === 'ascii') renderASCII(now);
+      else renderCRT();
+
+      // Красные квадраты-помехи поверх глаза
+      for (let i = glitchBoxes.length - 1; i >= 0; i--) {
+        const b = glitchBoxes[i];
+        b.life -= dt;
+        if (b.life <= 0) {
+          glitchBoxes.splice(i, 1);
+          continue;
+        }
+        ctx.fillStyle = b.red
+          ? `rgba(255, 16, 36, ${Math.min(0.65, b.life * 2.5)})`
+          : `rgba(0, 230, 255, ${Math.min(0.35, b.life * 1.5)})`;
+        ctx.fillRect(b.x, b.y, b.w, b.h);
+      }
+
+      requestAnimationFrame(loop);
+    }
+
+    requestAnimationFrame(loop);
+  </script>
+</body>
+</html>
